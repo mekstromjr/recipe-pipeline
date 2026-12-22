@@ -189,6 +189,17 @@ def run(
                     return
                 time.sleep(cfg.poll_seconds)
                 continue
+            # A 5xx means the service is unwell, and 429 means slow down. Raising
+            # here would exit the process and cost a pod restart for one bad poll
+            # (recipe-pipeline#19: 28 restarts, every one a 500 on this call).
+            # 4xx still raises: a bad key or URL is a configuration error, and
+            # spinning on it would hide the mistake.
+            if r.status_code >= 500 or r.status_code == 429:
+                logger.warning("claim returned %d; backing off", r.status_code)
+                if once:
+                    r.raise_for_status()
+                time.sleep(cfg.poll_seconds)
+                continue
             r.raise_for_status()
             process_one(http, settings, cfg, r.json(), ocr_backend=ocr_backend)
             if once:
