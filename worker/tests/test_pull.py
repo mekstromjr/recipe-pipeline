@@ -134,6 +134,45 @@ def test_run_once_exits_on_empty_queue():
     run(settings(), CFG, once=True, transport=httpx.MockTransport(handler))
 
 
+def test_claim_server_error_is_skipped_not_fatal(monkeypatch):
+    """A 5xx on claim is one bad poll, not a process exit (recipe-pipeline#19).
+
+    Before this, raise_for_status() on a 500 propagated out of run() and exited the
+    interpreter, so every server hiccup cost a Kubernetes pod restart.
+    """
+
+    class StopLoop(Exception):
+        pass
+
+    claims: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/worker/claim"
+        claims.append(1)
+        if len(claims) <= 2:
+            return httpx.Response(500, text="boom")
+        raise StopLoop  # break out of the endless loop once the point is made
+
+    sleeps: list[int] = []
+    monkeypatch.setattr(pull.time, "sleep", lambda s: sleeps.append(s))
+
+    with pytest.raises(StopLoop):
+        run(settings(), CFG, transport=httpx.MockTransport(handler))
+
+    assert len(claims) == 3
+    assert sleeps == [CFG.poll_seconds, CFG.poll_seconds]
+
+
+def test_claim_client_error_still_raises():
+    """4xx stays fatal: a bad worker key must not spin forever."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, text="nope")
+
+    with pytest.raises(httpx.HTTPStatusError):
+        run(settings(), CFG, transport=httpx.MockTransport(handler))
+
+
 @pytest.mark.parametrize(
     ("hours", "hour", "expected"),
     [("", 3, True), ("09-17", 10, True), ("09-17", 8, False), ("09-17", 17, False),
